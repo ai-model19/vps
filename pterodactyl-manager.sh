@@ -254,20 +254,43 @@ NGINXEOF
 # ------------------------------------------------------------
 # Helper: call the Panel Application API
 # ------------------------------------------------------------
-api_call() {
-  # $1 = method, $2 = path, $3 = json body (optional)
-  local method="$1" path="$2" body="$3"
+# Some hosting providers (e.g. boxd.sh) put a bot-detection/challenge proxy in
+# front of the public domain, which serves an HTML "please wait" page to
+# non-browser clients like curl instead of reaching the actual app. If that
+# happens, and this script is running on the SAME machine as the Panel, we
+# transparently retry against 127.0.0.1 with a Host header, which goes
+# straight to Nginx/Laravel and skips that outer proxy entirely.
+_api_raw() {
+  local base="$1" method="$2" path="$3" body="$4" hostheader="$5"
+  local hostarg=()
+  [ -n "$hostheader" ] && hostarg=(-H "Host: ${hostheader}")
   if [ -n "$body" ]; then
-    curl -sS -X "$method" "${PANEL_URL}${path}" \
+    curl -sS -k -X "$method" "${base}${path}" "${hostarg[@]}" \
       -H "Authorization: Bearer ${API_KEY}" \
       -H "Accept: application/json" \
       -H "Content-Type: application/json" \
       -d "$body"
   else
-    curl -sS -X "$method" "${PANEL_URL}${path}" \
+    curl -sS -k -X "$method" "${base}${path}" "${hostarg[@]}" \
       -H "Authorization: Bearer ${API_KEY}" \
       -H "Accept: application/json"
   fi
+}
+
+api_call() {
+  local method="$1" path="$2" body="$3"
+  local resp
+  resp=$(_api_raw "$PANEL_URL" "$method" "$path" "$body")
+  if ! echo "$resp" | jq empty >/dev/null 2>&1; then
+    local host_only
+    host_only=$(echo "$PANEL_URL" | sed -E 's#^https?://##' | sed 's#/$##')
+    local local_resp
+    local_resp=$(_api_raw "http://127.0.0.1" "$method" "$path" "$body" "$host_only")
+    if echo "$local_resp" | jq empty >/dev/null 2>&1; then
+      resp="$local_resp"
+    fi
+  fi
+  echo "$resp"
 }
 
 # ------------------------------------------------------------
