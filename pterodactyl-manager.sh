@@ -455,14 +455,26 @@ JSON
     echo "${CONFIG_YAML:0:800}"
     fail "Aborting."
   fi
-  # If the Panel wrapped the YAML inside a JSON string (happens when the
-  # request's Accept header makes it content-negotiate to JSON), the raw body
-  # starts with a literal double-quote and contains escaped \n sequences
-  # instead of real newlines. Decode it back to plain YAML in that case.
+  # The Panel's configuration endpoint returns a plain JSON object when asked
+  # with Accept: application/json (which api_call always sends). Wings' YAML
+  # parser cannot read that directly -- JSON escapes like "\/" are invalid in
+  # YAML ("found unknown escape character"). Detect this and properly convert
+  # the JSON into real YAML before writing it out.
   FIRST_CHAR="${CONFIG_YAML:0:1}"
   if [ "$FIRST_CHAR" == "\"" ]; then
-    info "Panel returned the config JSON-escaped — decoding it back to plain YAML..."
+    # Rare case: Panel wrapped the YAML text itself inside a JSON string.
+    info "Panel returned the config as a JSON-wrapped string — unwrapping it..."
     CONFIG_YAML=$(echo "$CONFIG_YAML" | jq -r '.')
+  elif echo "$CONFIG_YAML" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    # Common case: Panel returned a genuine JSON object. Convert to real YAML.
+    info "Panel returned the config as JSON — converting it to real YAML..."
+    if ! python3 -c "import yaml" >/dev/null 2>&1; then
+      run_task "Installing python3-yaml (needed to convert config to YAML)" sudo apt install -y python3-yaml
+    fi
+    CONFIG_YAML=$(echo "$CONFIG_YAML" | python3 -c "import sys, json, yaml; print(yaml.dump(json.load(sys.stdin), default_flow_style=False, sort_keys=False))")
+    if [ -z "$CONFIG_YAML" ]; then
+      fail "Failed to convert the Panel's JSON config into YAML."
+    fi
   fi
 
   # ---- Install Docker + Wings binary ----
