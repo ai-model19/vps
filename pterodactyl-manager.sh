@@ -422,9 +422,12 @@ JSON
 
   # ---- Allocation ----
   echo
-  read -rp "Public IP for game server allocations (0.0.0.0 to bind all interfaces): " ALLOC_IP
-  read -rp "IP Alias shown to players (your public IP/domain): " ALLOC_ALIAS
-  read -rp "Port range for game servers (e.g. 25565-25570): " ALLOC_PORTS
+  read -rp "Public IP for game server allocations (0.0.0.0 to bind all interfaces) [0.0.0.0]: " ALLOC_IP
+  ALLOC_IP=${ALLOC_IP:-0.0.0.0}
+  read -rp "IP Alias shown to players (your public IP/domain) [${NODE_FQDN}]: " ALLOC_ALIAS
+  ALLOC_ALIAS=${ALLOC_ALIAS:-$NODE_FQDN}
+  read -rp "Port range for game servers (e.g. 25565-25570) [25565-25570]: " ALLOC_PORTS
+  ALLOC_PORTS=${ALLOC_PORTS:-25565-25570}
 
   info "Creating allocations..."
   ALLOC_BODY=$(cat <<JSON
@@ -451,6 +454,15 @@ JSON
     echo -e "${RED}Could not fetch a valid node configuration. Raw response:${R}"
     echo "${CONFIG_YAML:0:800}"
     fail "Aborting."
+  fi
+  # If the Panel wrapped the YAML inside a JSON string (happens when the
+  # request's Accept header makes it content-negotiate to JSON), the raw body
+  # starts with a literal double-quote and contains escaped \n sequences
+  # instead of real newlines. Decode it back to plain YAML in that case.
+  FIRST_CHAR="${CONFIG_YAML:0:1}"
+  if [ "$FIRST_CHAR" == "\"" ]; then
+    info "Panel returned the config JSON-escaped — decoding it back to plain YAML..."
+    CONFIG_YAML=$(echo "$CONFIG_YAML" | jq -r '.')
   fi
 
   # ---- Install Docker + Wings binary ----
