@@ -18,7 +18,9 @@
 #   Admin -> Application API -> Create New (can't be done headless/safely).
 # ============================================================
 
-set -e
+# NOTE: deliberately not using 'set -e' here — API calls that return an error
+# page (HTML/JSON error) must be inspected and reported, not silently kill the
+# whole script. Each step below checks its own result explicitly.
 
 # ---------- colors ----------
 R='\033[0m'; B='\033[1m'
@@ -276,7 +278,22 @@ install_wings() {
   detect_specs
 
   read -rp "Panel URL (e.g. https://panel.example.com, no trailing slash): " PANEL_URL
-  read -rsp "Application API key (from Admin -> Application API): " API_KEY; echo
+  PANEL_URL="${PANEL_URL%/}"   # strip a trailing slash if the user included one
+
+  read -rsp "Application API key (from Admin -> Application API, input is hidden): " API_KEY; echo
+  if [ -z "$API_KEY" ]; then
+    fail "No key was entered (empty input). Paste it and press Enter."
+  fi
+  if [ "${#API_KEY}" -lt 10 ]; then
+    echo -e "${RED}That key looks too short (${#API_KEY} characters) to be a real API key.${R}"
+    fail "Check your clipboard and try again."
+  fi
+  echo -e "${CYAN}Key received:${R} ${API_KEY:0:6}********${API_KEY: -4}  (${#API_KEY} characters)"
+  read -rp "Does that look right? (y/n) [y]: " CONFIRM_KEY
+  CONFIRM_KEY=${CONFIRM_KEY:-y}
+  if [[ ! "$CONFIRM_KEY" =~ ^[Yy] ]]; then
+    fail "Re-run the script and paste the key again."
+  fi
 
   info "Verifying API key..."
   TEST=$(api_call GET "/api/application/nodes")
@@ -287,6 +304,12 @@ install_wings() {
 
   # ---- Location ----
   LOCATIONS=$(api_call GET "/api/application/locations")
+  if ! echo "$LOCATIONS" | jq empty >/dev/null 2>&1; then
+    echo -e "${RED}Panel did not return valid JSON for GET /api/application/locations.${R}"
+    echo "Raw response below (first 500 chars) — check your Panel URL / API key / nginx config:"
+    echo "${LOCATIONS:0:500}"
+    fail "Aborting: can't continue without a working API connection."
+  fi
   LOC_COUNT=$(echo "$LOCATIONS" | jq '.data | length' 2>/dev/null || echo 0)
   LOC_ID=""
   if [ "$LOC_COUNT" -gt 0 ] 2>/dev/null; then
@@ -300,9 +323,17 @@ install_wings() {
     read -rp "New location description [Auto-created]: " LOC_DESC
     LOC_DESC=${LOC_DESC:-Auto-created}
     LOC_RESP=$(api_call POST "/api/application/locations" "{\"short\":\"${LOC_SHORT}\",\"long\":\"${LOC_DESC}\"}")
-    LOC_ID=$(echo "$LOC_RESP" | jq -r '.attributes.id' 2>/dev/null)
-    if [ -z "$LOC_ID" ] || [ "$LOC_ID" == "null" ]; then
-      fail "Could not create location. Response: $LOC_RESP"
+    if ! echo "$LOC_RESP" | jq empty >/dev/null 2>&1; then
+      echo -e "${RED}Panel did not return valid JSON when creating the location.${R}"
+      echo "Raw response below (first 800 chars):"
+      echo "${LOC_RESP:0:800}"
+      fail "Aborting."
+    fi
+    LOC_ID=$(echo "$LOC_RESP" | jq -r '.attributes.id // empty')
+    if [ -z "$LOC_ID" ]; then
+      echo -e "${RED}Panel response had no location ID. Full response:${R}"
+      echo "$LOC_RESP" | jq .
+      fail "Could not create location."
     fi
     ok "Location created (ID ${LOC_ID})"
   fi
@@ -352,9 +383,17 @@ JSON
 
   info "Creating node via API..."
   NODE_RESP=$(api_call POST "/api/application/nodes" "$NODE_BODY")
-  NODE_ID=$(echo "$NODE_RESP" | jq -r '.attributes.id' 2>/dev/null)
-  if [ -z "$NODE_ID" ] || [ "$NODE_ID" == "null" ]; then
-    fail "Could not create node. Response: $NODE_RESP"
+  if ! echo "$NODE_RESP" | jq empty >/dev/null 2>&1; then
+    echo -e "${RED}Panel did not return valid JSON when creating the node.${R}"
+    echo "Raw response below (first 800 chars):"
+    echo "${NODE_RESP:0:800}"
+    fail "Aborting."
+  fi
+  NODE_ID=$(echo "$NODE_RESP" | jq -r '.attributes.id // empty')
+  if [ -z "$NODE_ID" ]; then
+    echo -e "${RED}Panel response had no node ID. Full response:${R}"
+    echo "$NODE_RESP" | jq .
+    fail "Could not create node."
   fi
   ok "Node created (ID ${NODE_ID})"
 
@@ -374,13 +413,21 @@ JSON
 JSON
 )
   ALLOC_RESP=$(api_call POST "/api/application/nodes/${NODE_ID}/allocations" "$ALLOC_BODY")
-  ok "Allocations created for ${ALLOC_PORTS}"
+  if echo "$ALLOC_RESP" | jq empty >/dev/null 2>&1 && echo "$ALLOC_RESP" | jq -e '.errors' >/dev/null 2>&1; then
+    echo -e "${YELLOW}Panel reported an issue creating allocations:${R}"
+    echo "$ALLOC_RESP" | jq .
+    warn "Continuing anyway — you can add allocations manually in the Panel later."
+  else
+    ok "Allocations created for ${ALLOC_PORTS}"
+  fi
 
   # ---- Fetch the real Wings config straight from the Panel ----
   info "Fetching Wings configuration from Panel..."
   CONFIG_YAML=$(api_call GET "/api/application/nodes/${NODE_ID}/configuration")
-  if [ -z "$CONFIG_YAML" ]; then
-    fail "Could not fetch node configuration."
+  if [ -z "$CONFIG_YAML" ] || echo "$CONFIG_YAML" | grep -qi '"errors"\|<html'; then
+    echo -e "${RED}Could not fetch a valid node configuration. Raw response:${R}"
+    echo "${CONFIG_YAML:0:800}"
+    fail "Aborting."
   fi
 
   # ---- Install Docker + Wings binary ----
