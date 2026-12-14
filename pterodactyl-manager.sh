@@ -277,6 +277,7 @@ _api_raw() {
   fi
 }
 
+API_USED_FALLBACK=0
 api_call() {
   local method="$1" path="$2" body="$3"
   local resp
@@ -288,9 +289,100 @@ api_call() {
     local_resp=$(_api_raw "http://127.0.0.1" "$method" "$path" "$body" "$host_only")
     if echo "$local_resp" | jq empty >/dev/null 2>&1; then
       resp="$local_resp"
+      API_USED_FALLBACK=1
     fi
   fi
   echo "$resp"
+}
+
+# ------------------------------------------------------------
+# Robust, idempotent config.yml fixer (Python + PyYAML instead of
+# fragile sed/grep text matching, which broke in practice because:
+#   - The Panel's API can return the config as JSON, not YAML, and
+#     JSON's "\/" escapes are invalid YAML escapes -> Wings crash loop
+#   - "allowed_origins" can come back as an empty array OR as JSON
+#     null depending on the Panel version/DB state, and a sed pattern
+#     written for one case silently does nothing for the other
+#   - Re-running this across restarts needs to be safe to repeat
+# This single function normalizes ssl/ports/allowed_origins/remote
+# correctly no matter what shape the input config is in (JSON or YAML).
+# ------------------------------------------------------------
+ensure_python_yaml() {
+  if ! python3 -c "import yaml" >/dev/null 2>&1; then
+    run_task "Installing python3-yaml (needed to safely edit Wings config)" sudo apt install -y python3-yaml
+  fi
+}
+
+apply_wings_config_fix() {
+  # $1 = panel origin to allow (for allowed_origins / WebSocket CORS)
+  # $2 = optional remote override (e.g. http://127.0.0.1 to bypass a
+  #      bot-challenge proxy that blocks Wings' own outbound requests)
+  #
+  # IMPORTANT: this reads and writes /etc/pterodactyl/config.yml directly
+  # inside the Python process (not via a shell pipe into stdin) -- piping
+  # data into `python3 -` while ALSO using a heredoc for the script itself
+  # is a trap: the heredoc wins control of stdin, the piped config data is
+  # silently discarded, and the "fix" would overwrite the whole file with
+  # only the handful of keys this script sets (token/uuid/remote/etc. all
+  # gone). Reading/writing the file by path from inside Python avoids that
+  # entirely.
+  local panel_origin="$1" remote_override="$2"
+  ensure_python_yaml
+
+  if [ ! -f /etc/pterodactyl/config.yml ]; then
+    fail "No /etc/pterodactyl/config.yml found to fix."
+  fi
+
+  if ! sudo python3 - "$panel_origin" "$remote_override" <<'PYEOF'
+import sys, os, yaml
+
+panel_origin = sys.argv[1] if len(sys.argv) > 1 else ""
+remote_override = sys.argv[2] if len(sys.argv) > 2 else ""
+path = "/etc/pterodactyl/config.yml"
+
+with open(path) as f:
+    data = yaml.safe_load(f) or {}
+
+if not isinstance(data, dict):
+    print("config root is not a mapping -- refusing to touch it", file=sys.stderr)
+    sys.exit(1)
+
+# -- Force Wings to always bind its REAL internal ports --
+api = data.setdefault("api", {})
+api["port"] = 8080
+
+ssl = api.setdefault("ssl", {})
+cert = ssl.get("cert")
+key = ssl.get("key")
+has_real_cert = bool(cert) and bool(key) and os.path.isfile(cert) and os.path.isfile(key)
+if not has_real_cert:
+    ssl["enabled"] = False
+
+system = data.setdefault("system", {})
+sftp = system.setdefault("sftp", {})
+sftp["bind_port"] = 2022
+
+# -- allowed_origins: handle null, missing, or already-populated list --
+origins = data.get("allowed_origins")
+if not isinstance(origins, list):
+    origins = []
+if panel_origin and panel_origin not in origins:
+    origins.append(panel_origin)
+data["allowed_origins"] = origins
+
+# -- remote override (bypass a bot-challenge proxy if needed) --
+if remote_override:
+    data["remote"] = remote_override
+
+with open(path, "w") as f:
+    yaml.dump(data, f, default_flow_style=False, sort_keys=False)
+PYEOF
+  then
+    echo -e "${RED}Could not safely fix config.yml -- see the Python error above.${R}"
+    fail "Aborting rather than risk a broken config."
+  fi
+
+  ok "Config normalized (internal ports, SSL, allowed_origins$( [ -n "$remote_override" ] && echo ", remote" ))"
 }
 
 # ------------------------------------------------------------
@@ -493,21 +585,18 @@ JSON
 
   echo "$CONFIG_YAML" | sudo tee /etc/pterodactyl/config.yml > /dev/null
 
-  # ---- Safety fixes (lessons learned) ----
-  CERT_PATH=$(grep -oP '(?<=cert: ).*' /etc/pterodactyl/config.yml | head -1)
-  if [ -z "$CERT_PATH" ] || [ ! -f "$CERT_PATH" ]; then
-    info "No real SSL cert on disk -> forcing Wings' own ssl.enabled: false (prevents crash loop)."
-    sudo sed -i '/^  ssl:/,/^  upload_limit:/ s/enabled: true/enabled: false/' /etc/pterodactyl/config.yml
+  # ---- Safety fixes (lessons learned), applied via the robust Python fixer ----
+  # yaml.safe_load parses JSON just fine too, so this one step handles both the
+  # "Panel returned raw JSON" escape-character crash AND the allowed_origins
+  # null/missing/empty inconsistency, in a single idempotent pass.
+  REMOTE_OVERRIDE=""
+  if [ "${API_USED_FALLBACK:-0}" == "1" ]; then
+    REMOTE_OVERRIDE="http://127.0.0.1"
+    warn "The Panel domain appears to sit behind a bot-challenge proxy that blocks"
+    warn "automated requests. Setting Wings' 'remote' to http://127.0.0.1 so Wings"
+    warn "can always reach the Panel directly (bypassing that proxy)."
   fi
-  # Wings should always listen on its real internal port; only the Panel-facing
-  # "daemon_listen" (what we just set to $DAEMON_PORT) is the externally reachable one.
-  sudo sed -i "s/^  port: .*/  port: 8080/" /etc/pterodactyl/config.yml
-  sudo sed -i "s/^    bind_port: .*/    bind_port: 2022/" /etc/pterodactyl/config.yml
-
-  if grep -q "^allowed_origins: \[\]" /etc/pterodactyl/config.yml; then
-    sudo sed -i "s#^allowed_origins: \[\]#allowed_origins:\n  - '${PANEL_URL}'#" /etc/pterodactyl/config.yml
-    ok "allowed_origins set to ${PANEL_URL} (fixes WebSocket 403)"
-  fi
+  apply_wings_config_fix "${PANEL_URL}" "${REMOTE_OVERRIDE}"
 
   sudo tee /etc/systemd/system/wings.service > /dev/null <<'EOF'
 [Unit]
@@ -551,6 +640,140 @@ EOF
 # ------------------------------------------------------------
 # Option 3: Restart everything
 # ------------------------------------------------------------
+# ------------------------------------------------------------
+# Option 7: Diagnose & Auto-Fix Node (run this any time it shows offline)
+# ------------------------------------------------------------
+diagnose_and_fix() {
+  echo -e "${B}=== Diagnose & Auto-Fix Node ===${R}"
+  if [ ! -f /etc/pterodactyl/config.yml ]; then
+    fail "No Wings config found on this machine (/etc/pterodactyl/config.yml missing). Install Wings first."
+  fi
+
+  read -rp "Panel URL (e.g. https://panel.example.com): " PANEL_URL
+  PANEL_URL="${PANEL_URL%/}"
+
+  info "Checking if the Panel's own public domain is reachable directly (not behind a challenge/proxy that blocks non-browser requests)..."
+  PANEL_TEST=$(curl -sS -m 8 "${PANEL_URL}/" 2>/dev/null)
+  REMOTE_OVERRIDE=""
+  if ! echo "$PANEL_TEST" | grep -qi "pterodactyl\|csrf-token\|<!doctype html"; then
+    warn "The Panel's public domain didn't return a normal Panel page from here."
+    warn "This usually means a provider-side bot-challenge/proxy is in the way for"
+    warn "non-browser requests (this is harmless for real visitors using a browser)."
+    read -rp "Make Wings talk to the Panel via 127.0.0.1 instead, to bypass that? (y/n) [y]: " BYPASS
+    BYPASS=${BYPASS:-y}
+    if [[ "$BYPASS" =~ ^[Yy] ]]; then
+      REMOTE_OVERRIDE="http://127.0.0.1"
+    fi
+  else
+    ok "Panel domain looks directly reachable."
+  fi
+
+  apply_wings_config_fix "${PANEL_URL}" "${REMOTE_OVERRIDE}"
+
+  info "Restarting Wings..."
+  sudo systemctl restart wings
+  sleep 3
+  local pid1 pid2
+  pid1=$(systemctl show -p MainPID wings | cut -d= -f2)
+  sleep 4
+  pid2=$(systemctl show -p MainPID wings | cut -d= -f2)
+
+  if [ "$pid1" != "0" ] && [ "$pid1" == "$pid2" ] && systemctl is-active --quiet wings; then
+    ok "Wings is running and stable (PID ${pid2} unchanged over 4s -- not crash-looping)."
+  else
+    echo -e "${RED}Wings is still restarting/crashing. Recent logs:${R}"
+    sudo journalctl -u wings -n 20 --no-pager
+    fail "Fix did not fully resolve it -- see the logs above for the real error."
+  fi
+
+  LOCAL_CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/api/system)
+  echo -e "  Local Wings API check: ${CYAN}${LOCAL_CODE}${R} (401 or 200 = good, anything else/empty = bad)"
+
+  echo
+  echo -e "${B}If the node STILL shows a red/offline indicator in the Panel after this:${R}"
+  echo "  - Open the Panel's Node page in your browser, press F12 -> Console, refresh,"
+  echo "    and look for a red error (Mixed Content / CORS / WebSocket / 502, etc.)"
+  echo "    That exact error tells you precisely what's still blocking it."
+  echo "  - If your provider's dashboard lets you forward a public port/subdomain to"
+  echo "    this machine, double check the Node's FQDN/Daemon Port in the Panel"
+  echo "    actually match whatever forwards to Wings' internal port 8080 -- and that"
+  echo "    the PANEL's own domain still forwards to port 80, not 8080."
+}
+
+# ------------------------------------------------------------
+# Option 8: Install self-healing watchdog (auto-fixes + restarts Wings
+# on its own if it ever drifts out of a healthy state again later)
+# ------------------------------------------------------------
+install_selfheal() {
+  echo -e "${B}=== Install self-healing watchdog ===${R}"
+  if [ ! -f /etc/pterodactyl/config.yml ]; then
+    fail "No Wings config found on this machine. Install Wings first."
+  fi
+  read -rp "Panel URL to keep allowed_origins/remote correct for: " PANEL_URL
+  PANEL_URL="${PANEL_URL%/}"
+  ensure_python_yaml
+
+  sudo tee /usr/local/bin/wings-selfheal.sh > /dev/null <<EOF
+#!/bin/bash
+# Auto-generated by pterodactyl-manager.sh -- re-applies known-good Wings
+# config settings and restarts Wings if it's not actually running.
+# Safe to run repeatedly (idempotent).
+PANEL_URL="${PANEL_URL}"
+LOG=/var/log/wings-selfheal.log
+
+fix_config() {
+  python3 - "\$PANEL_URL" <<'PYEOF' > /tmp/wings-config-fixed.yml 2>>"\$LOG"
+import sys, os, yaml
+panel_origin = sys.argv[1]
+with open("/etc/pterodactyl/config.yml") as f:
+    data = yaml.safe_load(f) or {}
+api = data.setdefault("api", {})
+api["port"] = 8080
+ssl = api.setdefault("ssl", {})
+cert = ssl.get("cert"); key = ssl.get("key")
+has_real_cert = bool(cert) and bool(key) and os.path.isfile(cert) and os.path.isfile(key)
+if not has_real_cert:
+    ssl["enabled"] = False
+system = data.setdefault("system", {})
+sftp = system.setdefault("sftp", {})
+sftp["bind_port"] = 2022
+origins = data.get("allowed_origins")
+if not isinstance(origins, list):
+    origins = []
+if panel_origin and panel_origin not in origins:
+    origins.append(panel_origin)
+data["allowed_origins"] = origins
+sys.stdout.write(yaml.dump(data, default_flow_style=False, sort_keys=False))
+PYEOF
+  if [ -s /tmp/wings-config-fixed.yml ]; then
+    if ! diff -q /tmp/wings-config-fixed.yml /etc/pterodactyl/config.yml >/dev/null 2>&1; then
+      cp /tmp/wings-config-fixed.yml /etc/pterodactyl/config.yml
+      echo "\$(date): config drift detected and corrected" >> "\$LOG"
+      systemctl restart wings
+    fi
+  fi
+}
+
+if ! systemctl is-active --quiet wings; then
+  echo "\$(date): wings was not active, restarting" >> "\$LOG"
+  systemctl restart wings
+  sleep 3
+fi
+
+fix_config
+EOF
+
+  sudo chmod +x /usr/local/bin/wings-selfheal.sh
+
+  ( sudo crontab -l 2>/dev/null | grep -v 'wings-selfheal.sh' ; \
+    echo "*/5 * * * * /usr/local/bin/wings-selfheal.sh" ) | sudo crontab -
+
+  ok "Self-heal watchdog installed: runs every 5 minutes as root."
+  echo "  Script:  /usr/local/bin/wings-selfheal.sh"
+  echo "  Log:     /var/log/wings-selfheal.log"
+  echo "  Remove:  sudo crontab -e   (delete the wings-selfheal.sh line)"
+}
+
 restart_all() {
   echo -e "${B}=== Restarting services ===${R}"
   for svc in nginx mariadb redis-server php8.3-fpm wings docker; do
@@ -591,15 +814,7 @@ install_wings_manual() {
   read -rp "Panel URL (for allowed_origins): " PANEL_URL
 
   echo "$RAW_CONFIG" | sudo tee /etc/pterodactyl/config.yml > /dev/null
-  CERT_PATH=$(grep -oP '(?<=cert: ).*' /etc/pterodactyl/config.yml | head -1)
-  if [ -z "$CERT_PATH" ] || [ ! -f "$CERT_PATH" ]; then
-    sudo sed -i '/^  ssl:/,/^  upload_limit:/ s/enabled: true/enabled: false/' /etc/pterodactyl/config.yml
-    ok "Forced ssl.enabled: false (no cert found)"
-  fi
-  if grep -q "^allowed_origins: \[\]" /etc/pterodactyl/config.yml; then
-    sudo sed -i "s#^allowed_origins: \[\]#allowed_origins:\n  - '${PANEL_URL}'#" /etc/pterodactyl/config.yml
-    ok "allowed_origins set"
-  fi
+  apply_wings_config_fix "${PANEL_URL}" ""
 
   sudo tee /etc/systemd/system/wings.service > /dev/null <<'EOF'
 [Unit]
@@ -638,9 +853,11 @@ main_menu() {
   echo "  3) Restart Panel + Wings services"
   echo "  4) Install requirements only (PHP, MariaDB, Nginx, Redis, Docker)"
   echo "  5) Install Wings -- manual (paste config.yml yourself, no API key needed)"
-  echo "  6) Exit"
+  echo "  6) Diagnose & Auto-Fix Node (run this if it ever shows offline again)"
+  echo "  7) Install self-healing watchdog (auto-fix + restart Wings every 5 min)"
+  echo "  8) Exit"
   echo
-  read -rp "Choose an option [1-6]: " choice
+  read -rp "Choose an option [1-8]: " choice
 
   case "$choice" in
     1) install_panel ;;
@@ -648,7 +865,9 @@ main_menu() {
     3) restart_all ;;
     4) requirements_only ;;
     5) install_wings_manual ;;
-    6) exit 0 ;;
+    6) diagnose_and_fix ;;
+    7) install_selfheal ;;
+    8) exit 0 ;;
     *) fail "Invalid option" ;;
   esac
 }
